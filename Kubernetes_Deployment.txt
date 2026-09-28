@@ -1,0 +1,1050 @@
+﻿================================================================================
+               SELF-HOSTED MULTI-TENANT KUBERNETES PLATFORM
+       Built on OpenStack Private Cloud with Keycloak SSO and Cloudflare Tunnel Edge Routing
+================================================================================
+
+================================================================================
+TABLE OF CONTENTS
+================================================================================
+
+1.  BACKGROUND AND CONTEXT
+2.  HARDWARE AND INFRASTRUCTURE OVERVIEW
+3.  NETWORK ARCHITECTURE AND THE CASE FOR QEMU SLIRP
+4.  PHASE 1 - VIRTUAL MACHINE PROVISIONING
+5.  PHASE 2 - OS PREPARATION AND KERNEL CONFIGURATION
+6.  PHASE 3 - CONTAINER RUNTIME (CONTAINERD) SETUP
+7.  PHASE 4 - KUBERNETES v1.35 INSTALLATION
+8.  PHASE 5 - CLUSTER INITIALIZATION AND CNI (CALICO)
+9.  PHASE 6 - PERSISTENT STORAGE (LOCAL-PATH-PROVISIONER)
+10. PHASE 7 - INGRESS CONTROLLER (NGINX) AND EDGE ROUTING (CLOUDFLARE)
+11. PHASE 8 - POSTGRESQL DATABASE DEPLOYMENT
+12. PHASE 9 - KEYCLOAK 26 DEPLOYMENT AND CONFIGURATION
+13. PHASE 10 - KUBE-API OIDC INTEGRATION
+14. PHASE 11 - MULTI-TENANT RBAC MODEL
+15. PHASE 12 - HEADLAMP DASHBOARD (SSO-ENABLED)
+16. PHASE 13 - DEVELOPER CLI WORKFLOW (KUBELOGIN)
+17. ARCHITECTURE DECISION LOG
+
+================================================================================
+1. BACKGROUND AND CONTEXT
+================================================================================
+
+This documents the construction of a complete, self-hosted Kubernetes
+as a Service (KaaS) platform built directly on top of an existing OpenStack
+private cloud infrastructure.
+
+The motivation was simple: OpenStack provides excellent VM-level isolation for
+tenants, but it lacks the modern container-native workflows that development
+teams expect. The goal of this project was to build a Kubernetes layer on top
+of the existing compute infrastructure that would:
+
+  1. Be completely independent of the OpenStack networking plane.
+  2. Support multiple organizations (tenants) with strict namespace isolation.
+  3. Use a Single Sign-On (SSO) model so employees have one login for
+     everything (Kubernetes CLI, web dashboard, and future applications).
+  4. Require zero manual intervention from the Cloud Administrator when an
+     organization adds new employees.
+  5. Be accessible from the public internet without opening any firewall ports
+     on the physical hosts.
+
+The platform was built on a physical compute node (Intel Xeon w9-3475X,
+72 logical cores, 250GB RAM, 3.6TB SSD) running both OpenStack workloads and
+a standalone QEMU/KVM hypervisor. It was designed to run entirely inside a
+single, powerful virtual machine.
+
+================================================================================
+2. HARDWARE AND INFRASTRUCTURE OVERVIEW
+================================================================================
+
+Physical Host (compute2):
+  - CPU:  Intel Xeon w9-3475X, 36 cores / 72 logical threads
+  - RAM:  250 GB DDR5
+  - Disk: 3.6 TB NVMe SSD (3.3 TB available)
+  - OS:   Ubuntu 22.04 LTS
+  - Role: OpenStack Compute Node + QEMU Hypervisor
+
+Kubernetes Virtual Machine:
+  - Allocated vCPUs:  24 (mapped to physical host threads)
+  - Allocated RAM:    100 GB
+  - Allocated Disk:   500 GB (qcow2 format)
+  - Guest OS:         Ubuntu 22.04 LTS Server
+  - Hostname:         k8s
+
+
+================================================================================
+3. NETWORK ARCHITECTURE AND THE CASE FOR QEMU SLIRP
+================================================================================
+
+One of the most critical architectural decisions in this project was the choice
+of networking model for the Kubernetes VM. Because the physical host was already
+running OpenStack/Kolla, its network interfaces were managed by Open vSwitch
+(OVS). The host had active Linux bridge interfaces with names like:
+
+  qbr3df3120c-75
+  qvb63b42568-7a
+  qbr207c3529-24
+
+These are OpenStack Neutron Linux bridges that manage tenant VM traffic. If I
+had attempted to create a TAP interface and bridge it into the host's physical
+NIC (enp0s31f6), I risked corrupting the MAC address tables and dropping
+packets on the existing OpenStack VMs and floating IPs.
+
+Therefore, I chose QEMU SLIRP (User-Mode Networking) with explicit port
+forwarding. This model works by creating a completely private, isolated NAT
+network inside the QEMU process itself. The Kubernetes VM gets an address in
+the 10.0.2.0/24 subnet (internal to QEMU), and selected ports on the physical
+host are mapped directly into the VM.
+
+Before committing to this design, I ran a connectivity test to verify that the
+OpenStack Controller node (which runs the Cloudflare Tunnel daemon) could
+successfully reach ports forwarded by QEMU on the compute node:
+
+  admin@controller:~$ nc -zv <COMPUTE_HOST_IP> 8000
+  Connection to <COMPUTE_HOST_IP> 8000 port [tcp/*] succeeded!
+
+  admin@controller:~$ nc -zv <COMPUTE_HOST_IP> 8080
+  Connection to <COMPUTE_HOST_IP> 8080 port [tcp/http-alt] succeeded!
+
+This confirmed that the Cloudflare Tunnel could reach my QEMU-hosted services.
+
+The final port mapping chosen was:
+  - Host Port 2223  -> VM Port 22   (SSH access for administration)
+  - Host Port 30080 -> VM Port 30080 (Kubernetes Ingress HTTP)
+  - Host Port 30443 -> VM Port 30443 (Kubernetes Ingress HTTPS)
+
+Port 2222 was already occupied by another VM. Port 8000 and 8080 were also
+taken. I chose 2223 for SSH and the 30xxx range for Ingress NodePorts because
+they were confirmed free.
+
+NOTE ON LIMITATIONS : SLIRP means the Kubernetes VM cannot be reached directly
+from the host's internal network by any node other than the compute2 host
+itself. The Cloudflare Tunnel on the controller reaches it because it routes
+through compute2's host interface (<COMPUTE_HOST_IP>). If you ever need the controller
+or other VMs to communicate directly with pods inside this Kubernetes cluster,
+you would need to switch to a TAP/bridge design or add NAT rules.
+
+================================================================================
+4. PHASE 1 - VIRTUAL MACHINE PROVISIONING
+================================================================================
+
+All commands in this section are run on the PHYSICAL COMPUTE2 HOST.
+
+Step 1: Create a dedicated directory for the Kubernetes VM 
+
+  user@compute-host:~$ mkdir -p /home/compute2/kubernetes-vm
+  user@compute-host:~$ cd /home/compute2/kubernetes-vm
+
+Step 2: Create the 500 GB virtual disk in QCOW2 format. QCOW2 is the native
+QEMU format and supports thin provisioning (the file starts small and grows on
+demand up to the maximum size), copy-on-write snapshots, and compression.
+
+  user@compute-host:~/kubernetes-vm$ qemu-img create -f qcow2 kubernetes-disk.qcow2 500G
+
+Step 3: Boot the VM with the Ubuntu 22.04 ISO attached for installation. I
+bind VNC to localhost (127.0.0.1) on display port 98 (TCP 5998)
+
+  user@compute-host:~/kubernetes-vm$ /usr/bin/qemu-system-x86_64 \
+    -enable-kvm -cpu host -m 100G -smp 24 \
+    -drive file=kubernetes-disk.qcow2,format=qcow2,if=virtio \
+    -cdrom /home/compute2/jupyter-vm/ubuntu-22.04-live-server.iso \
+    -vga virtio \
+    -netdev user,id=net0,hostfwd=tcp::2223-:22,hostfwd=tcp::30080-:30080,hostfwd=tcp::30443-:30443 \
+    -device virtio-net-pci,netdev=net0 \
+    -vnc 127.0.0.1:98
+
+EXPLANATION OF FLAGS:
+  -enable-kvm         : Enables hardware KVM acceleration. Without this, the VM
+                        would run in pure software emulation and be 10-100x slower.
+  -cpu host           : Passes the physical CPU's exact features through to the VM.
+                        This is required for Kubernetes to detect CPU extensions properly.
+  -m 100G             : Allocates exactly 100 GB of RAM from the host to this VM.
+  -smp 24             : Allocates 24 virtual CPUs (vCPUs) to the VM.
+  -drive ...if=virtio : Uses VirtIO for the disk interface, which is a paravirtualized
+                        driver with near-native disk performance.
+  -netdev user,...    : Creates the SLIRP NAT network with the specified port maps.
+  -device virtio-net  : Attaches the VirtIO NIC to the SLIRP network.
+  -vnc 127.0.0.1:98   : Exposes the VNC console only to localhost on port 5998.
+
+Step 4: Connect to the VNC console using TigerVNC on the compute2 desktop,
+connect to localhost:5998, and complete the standard Ubuntu 22.04 Server
+installation. During installation, make sure to:
+  - Choose the default disk partitioning (the entire 500 GB disk).
+  - Create a user (username: k8s in my case).
+  - Check the box to install OpenSSH Server.
+  - Set the hostname to something recognizable (e.g., k8s).
+
+Step 5: Once installation completes and the VM shuts down, reboot it without
+the ISO by running the production QEMU command with 'nohup' and '&' to
+detach it from the terminal:
+
+  nohup /usr/bin/qemu-system-x86_64 \
+    -enable-kvm -cpu host -m 100G -smp 24 \
+    -drive file=kubernetes-disk.qcow2,format=qcow2,if=virtio \
+    -vga virtio \
+    -netdev user,id=net0,hostfwd=tcp::2223-:22,hostfwd=tcp::30080-:30080,hostfwd=tcp::30443-:30443 \
+    -device virtio-net-pci,netdev=net0 \
+    -vnc 127.0.0.1:98 > qemu.log 2>&1 &
+
+Step 6: Once the VM is running, SSH into it from the compute2 host:
+
+  user@compute-host:~$ ssh -p 2223 k8s@127.0.0.1
+
+================================================================================
+5. PHASE 2 - OS PREPARATION AND KERNEL CONFIGURATION
+================================================================================
+
+All commands in this section are run INSIDE THE KUBERNETES VM via SSH.
+
+Step 1: DISABLE SWAP. This is a hard requirement for Kubernetes. kubelet will
+refuse to start if swap is enabled because swap allows the OS to swap container
+memory to disk, which can cause unpredictable pod performance. Kubernetes
+requires predictable memory boundaries.
+
+  user@k8s-node:~$ sudo swapoff -a
+  user@k8s-node:~$ sudo sed -i '/ swap / s/^\(.*\)$/#\1/g' /etc/fstab
+
+The 'sed' command comments out the swap line in /etc/fstab to prevent swap from
+being re-enabled on the next reboot.
+
+Step 2: LOAD REQUIRED KERNEL MODULES. Kubernetes networking requires the
+'overlay' module (for overlayfs, which containerd uses for image layering) and
+'br_netfilter' (which ensures iptables sees bridged traffic, required for
+Kubernetes network policies and service routing).
+
+  cat <<EOF | sudo tee /etc/modules-load.d/k8s.conf
+  overlay
+  br_netfilter
+  EOF
+
+  sudo modprobe overlay
+  sudo modprobe br_netfilter
+
+Step 3: CONFIGURE SYSCTL PARAMETERS. These kernel networking parameters must
+be set to allow containers to communicate properly.
+
+  cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
+  net.bridge.bridge-nf-call-iptables  = 1
+  net.bridge.bridge-nf-call-ip6tables = 1
+  net.ipv4.ip_forward                 = 1
+  EOF
+
+  sudo sysctl --system
+
+EXPLANATION:
+  - net.bridge.bridge-nf-call-iptables: Ensures that packets crossing Linux
+    bridges are processed by iptables. This is what makes Kubernetes Services
+    and NetworkPolicies work correctly. Without this, containers on the same
+    host could bypass Service routing rules.
+  - net.ipv4.ip_forward: Allows the host to forward packets between network
+    interfaces. This is essential for routing traffic from pod CIDR to external
+    networks (e.g., for image pulls).
+
+================================================================================
+6. PHASE 3 - CONTAINER RUNTIME (CONTAINERD) SETUP
+================================================================================
+
+Kubernetes requires a Container Runtime Interface (CRI)-compatible daemon.
+I use containerd, which is the reference CRI implementation and the same
+runtime used by most managed Kubernetes services (EKS, GKE, AKS).
+
+Step 1: Install containerd and its dependency, runc.
+
+  user@k8s-node:~$ sudo apt-get update
+  user@k8s-node:~$ sudo apt-get install -y containerd
+
+Step 2: Generate the default containerd configuration.
+
+  user@k8s-node:~$ sudo mkdir -p /etc/containerd
+  user@k8s-node:~$ containerd config default | sudo tee /etc/containerd/config.toml > /dev/null
+
+Step 3: THE CRITICAL CGROUP DRIVER FIX. This is the most commonly missed
+configuration step. Kubernetes uses systemd to manage container cgroups
+(control groups, which enforce CPU and memory limits on containers). By default,
+containerd uses the older 'cgroupfs' driver. If there is a mismatch between the
+cgroup driver containerd uses and what Kubernetes expects, the kubelet will
+crash-loop after initialization.
+
+I force containerd to use the 'SystemdCgroup' driver:
+
+  user@k8s-node:~$ sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+
+WHAT THIS DOES: In /etc/containerd/config.toml, find the section:
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+The sed command changes 'SystemdCgroup = false' to 'SystemdCgroup = true'
+within that section.
+
+Step 4: Restart and enable containerd.
+
+  user@k8s-node:~$ sudo systemctl restart containerd
+  user@k8s-node:~$ sudo systemctl enable containerd
+
+Verify it started successfully:
+  user@k8s-node:~$ sudo systemctl status containerd
+
+You should see "Active: active (running)" in the output.
+
+================================================================================
+7. PHASE 4 - KUBERNETES v1.35 INSTALLATION
+================================================================================
+
+I install the Kubernetes toolchain (kubeadm, kubelet, kubectl) from the
+official Kubernetes package repository. I chose v1.35.x because it was the
+current stable minor version at the time of deployment (v1.37 was available
+but too new for my environment's tested dependencies).
+
+IMPORTANT: Always use version-specific repositories. Kubernetes makes breaking
+changes between minor versions and provides distinct apt repositories for each.
+
+Step 1: Install prerequisites for secure apt repository access.
+
+  user@k8s-node:~$ sudo apt-get update
+  user@k8s-node:~$ sudo apt-get install -y apt-transport-https ca-certificates curl gpg
+
+Step 2: Add the Kubernetes v1.35 signing key. This is the GPG key used by the
+Kubernetes project to sign their packages, allowing apt to verify authenticity.
+
+  user@k8s-node:~$ sudo mkdir -p -m 755 /etc/apt/keyrings
+  user@k8s-node:~$ curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.35/deb/Release.key | \
+    sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+Step 3: Add the Kubernetes v1.35 apt repository.
+
+  user@k8s-node:~$ echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] \
+    https://pkgs.k8s.io/core:/stable:/v1.35/deb/ /' | \
+    sudo tee /etc/apt/sources.list.d/kubernetes.list
+
+Step 4: Install the three core Kubernetes binaries.
+  - kubeadm:  The cluster bootstrapping tool.
+  - kubelet:  The node agent that runs on every node and manages pods.
+  - kubectl:  The command-line interface for interacting with the API server.
+
+  user@k8s-node:~$ sudo apt-get update
+  user@k8s-node:~$ sudo apt-get install -y kubelet kubeadm kubectl
+
+Step 5: LOCK THE VERSIONS. This prevents 'apt upgrade' from accidentally
+upgrading Kubernetes to a new minor version (e.g., v1.36), which can break
+your cluster if done outside of a planned upgrade procedure.
+
+  user@k8s-node:~$ sudo apt-mark hold kubelet kubeadm kubectl
+
+ACTUAL VERSIONS INSTALLED (confirmed from output):
+  - kubeadm:        1.35.8-1.1
+  - kubectl:        1.35.8-1.1
+  - kubelet:        1.35.8-1.1
+  - kubernetes-cni: 1.8.0-1.1
+
+================================================================================
+8. PHASE 5 - CLUSTER INITIALIZATION AND CNI (CALICO)
+================================================================================
+
+Step 1: INITIALIZE THE CONTROL PLANE. I use the Pod CIDR 172.16.0.0/16
+intentionally to avoid collisions with the existing OpenStack Neutron networks
+(192.168.200.0/24) and the libvirt default network (192.168.122.0/24) on the
+physical host. The Calico CNI later assigns pod IPs from this CIDR range.
+
+  user@k8s-node:~$ sudo kubeadm init --pod-network-cidr=172.16.0.0/16
+
+WHAT KUBEADM DOES DURING INIT:
+  - Generates TLS certificates for the API server, etcd, and internal CAs.
+  - Creates the API server, etcd, controller-manager, and scheduler as static
+    pods in /etc/kubernetes/manifests/.
+  - Configures kubelet to start as a system service.
+  - Creates the bootstrap token for node joining.
+  - Deploys CoreDNS and kube-proxy as initial cluster addons.
+
+IMPORTANT: The API server certificate is signed for the VM's internal IP
+(<VM_INTERNAL_IP> in the QEMU SLIRP network). Because this VM is behind NAT, the
+certificate does NOT include the physical host's IP (<COMPUTE_HOST_IP>). This means
+direct kubectl access from external machines requires either:
+  a. Using a Kubernetes API endpoint exposed through Cloudflare Tunnel (HTTPS).
+  b. Adding '--apiserver-cert-extra-sans=<COMPUTE_HOST_IP>' to the kubeadm init
+     command if you need direct IP-based kubectl access.
+
+Step 2: Configure kubectl for the k8s user.
+
+  user@k8s-node:~$ mkdir -p $HOME/.kube
+  user@k8s-node:~$ sudo cp -i /etc/kubernetes/admin.conf $HOME/.kube/config
+  user@k8s-node:~$ sudo chown $(id -u):$(id -g) $HOME/.kube/config
+
+Step 3: REMOVE THE CONTROL-PLANE TAINT. In a multi-node Kubernetes cluster,
+the control-plane node is tainted to prevent regular workloads from being
+scheduled on it (to protect API server stability). Since this is a single-node
+cluster, I must remove this taint or NO pods will ever be scheduled.
+
+  user@k8s-node:~$ kubectl taint nodes --all node-role.kubernetes.io/control-plane-
+
+Step 4: DEPLOY CALICO CNI (v3.32.1). Without a CNI plugin, pods cannot
+communicate with each other. Calico is a production-grade CNI that uses BGP
+for pod routing and provides NetworkPolicy enforcement for tenant isolation.
+
+Download the manifest and replace Calico's default CIDR (192.168.0.0/16) with
+My chosen CIDR (172.16.0.0/16):
+
+  user@k8s-node:~$ curl -O https://raw.githubusercontent.com/projectcalico/calico/v3.32.1/manifests/calico.yaml
+  user@k8s-node:~$ sed -i 's/192.168.0.0\/16/172.16.0.0\/16/g' calico.yaml
+  user@k8s-node:~$ kubectl apply -f calico.yaml
+
+Step 5: Monitor the node status until it transitions from NotReady to Ready.
+This typically takes 30-60 seconds as Calico's DaemonSet pods start and
+program the routing tables.
+
+  user@k8s-node:~$ kubectl get nodes -w
+
+  Output observed:
+  k8s   NotReady   control-plane   3m11s   v1.35.8
+  k8s   Ready      control-plane   3m44s   v1.35.8
+
+The node reaching Ready state confirms that containerd, kubelet, and Calico are
+all correctly configured and communicating.
+
+================================================================================
+9. PHASE 6 - PERSISTENT STORAGE (LOCAL-PATH-PROVISIONER)
+================================================================================
+
+By default, Kubernetes has no built-in storage provisioner. When a pod requests
+a PersistentVolumeClaim (PVC), someone or something must actually provision the
+underlying storage. For a single-node lab environment, local-path-provisioner
+is the simplest and most effective option.
+
+How it works: local-path-provisioner watches for PVC requests and automatically
+creates directories on the node's local filesystem (under /opt/local-path-provisioner
+by default). It creates a Kubernetes PersistentVolume pointing to that directory
+and binds it to the PVC. This allows stateful applications like PostgreSQL and
+Keycloak to survive pod restarts and redeployments.
+
+  user@k8s-node:~$ kubectl apply -f \
+    https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.37/deploy/local-path-storage.yaml
+
+Set it as the default StorageClass so that PVCs that don't explicitly name a
+StorageClass are automatically fulfilled:
+
+  user@k8s-node:~$ kubectl patch storageclass local-path \
+    -p '{"metadata": {"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+
+IMPORTANT NOTE ON LIMITATIONS: local-path storage is NOT highly available. If
+the node disk fails, all data is lost. For a production system, you would
+replace this with a distributed storage solution like Rook/Ceph, Longhorn, or
+an external NFS/iSCSI provisioner. This is documented as a known limitation
+of the current architecture.
+
+================================================================================
+10. PHASE 7 - INGRESS CONTROLLER (NGINX) AND EDGE ROUTING (CLOUDFLARE)
+================================================================================
+
+SECTION A: NGINX INGRESS CONTROLLER
+
+The Nginx Ingress Controller acts as the central HTTP reverse proxy for the
+cluster. All external HTTP/HTTPS traffic enters the cluster through this single
+service. Individual applications create Kubernetes Ingress resources to declare
+which hostname should route to their service.
+
+I use the "bare-metal" deployment manifest, which creates a NodePort service
+instead of a LoadBalancer service (which requires cloud provider support).
+
+Download the official manifest:
+  user@k8s-node:~$ curl -sO \
+    https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.11.2/deploy/static/provider/baremetal/deploy.yaml
+
+I must force the Service to use EXACTLY the NodePorts I mapped in the QEMU
+command (30080 for HTTP, 30443 for HTTPS). The default deployment assigns
+random NodePorts. If the NodePorts don't match the QEMU hostfwd rules,
+the Cloudflare Tunnel traffic will arrive at the host but be dropped by QEMU.
+
+Apply the manifest:
+  user@k8s-node:~$ kubectl apply -f deploy.yaml
+
+Then immediately patch the service to lock in my NodePorts:
+  user@k8s-node:~$ kubectl patch service ingress-nginx-controller -n ingress-nginx \
+    --type=json -p='[
+      {"op": "replace", "path": "/spec/ports/0/nodePort", "value": 30080},
+      {"op": "replace", "path": "/spec/ports/1/nodePort", "value": 30443}
+    ]'
+
+Verify the NodePort assignment:
+  user@k8s-node:~$ kubectl get svc ingress-nginx-controller -n ingress-nginx
+
+  Expected output should show:
+  PORT(S): 80:30080/TCP,443:30443/TCP
+
+SECTION B: CLOUDFLARE TUNNEL CONFIGURATION
+
+The Cloudflare Tunnel daemon (cloudflared) runs on the OpenStack Controller
+node (not on the Kubernetes VM or the physical compute host). This daemon
+maintains a persistent outbound connection to Cloudflare's edge network.
+Because it is an outbound connection, no inbound firewall rules need to be
+opened on any server.
+
+Before adding new routes, I inspected the existing configuration to avoid
+breaking any working services:
+
+  admin@controller:~$ sudo cat /etc/cloudflared/config.yml
+
+  Existing routes found:
+    - cloud.openstacklab.me   -> Nextcloud
+    - drive.openstacklab.me   -> Filerun
+    - monitor.openstacklab.me -> Grafana
+    - gitlab.kuberneteslab.me -> GitLab
+    - *.apps.kuberneteslab.me -> Dokku PaaS (existing wildcard)
+    - jupyter.openstacklab.me -> Jupyter VM (SLIRP reference)
+
+I added Kubernetes-specific routes by editing /etc/cloudflared/config.yml and
+adding entries ABOVE the existing wildcard catch-all line:
+
+  ingress:
+    # ... existing routes preserved above ...
+
+    # NEW: Route all Kubernetes application traffic to the Ingress NodePort
+    - hostname: "*.k8s.kuberneteslab.me"
+      service: http://<COMPUTE_HOST_IP>:30080
+
+    # NEW: Keycloak Identity Provider
+    - hostname: keycloak-k8s.openstacklab.me
+      service: http://<COMPUTE_HOST_IP>:30080
+
+    # NEW: Headlamp Dashboard
+    - hostname: dashboard.openstacklab.me
+      service: http://<COMPUTE_HOST_IP>:30080
+
+    # ... existing wildcard catch-all preserved below ...
+    - service: http_status:404
+
+DNS RECORDS: For each hostname added to the config, a corresponding CNAME DNS
+record must be created in Cloudflare pointing to the tunnel:
+
+  cloudflared tunnel route dns <TUNNEL_ID> keycloak-k8s.openstacklab.me
+  cloudflared tunnel route dns <TUNNEL_ID> dashboard.openstacklab.me
+
+After editing the config file, restart the tunnel:
+  admin@controller:~$ sudo systemctl restart cloudflared
+
+TRAFFIC FLOW (for reference):
+  User Browser
+    -> Cloudflare Edge (SSL termination)
+    -> Cloudflare Tunnel (encrypted outbound connection from controller)
+    -> admin@controller (cloudflared process)
+    -> http://<COMPUTE_HOST_IP>:30080 (physical host's mapped port)
+    -> QEMU SLIRP hostfwd (inside the qemu process)
+    -> VM port 30080 (inside the Kubernetes VM)
+    -> Nginx Ingress NodePort
+    -> Kubernetes Service
+    -> Application Pod
+
+================================================================================
+11. PHASE 8 - POSTGRESQL DATABASE DEPLOYMENT
+================================================================================
+
+Keycloak requires a production-grade relational database. The default in-memory
+H2 database is strictly forbidden in production by Keycloak's official
+documentation - all data is lost when the pod restarts.
+
+I deploy PostgreSQL 15 as a Kubernetes Deployment backed by a PVC on
+local-path-provisioner storage. In production, this should be replaced with a
+StatefulSet with read replicas, or a managed PostgreSQL service.
+
+The full manifest is applied using 'kubectl apply -f keycloak-stack.yaml',
+which contains both PostgreSQL and Keycloak as a combined stack file. The
+relevant PostgreSQL section:
+
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: postgres-pvc
+  spec:
+    accessModes:
+      - ReadWriteOnce
+    resources:
+      requests:
+        storage: 5Gi
+    storageClassName: local-path
+
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: postgres
+  spec:
+    selector:
+      matchLabels:
+        app: postgres
+    template:
+      metadata:
+        labels:
+          app: postgres
+      spec:
+        containers:
+        - name: postgres
+          image: postgres:15
+          env:
+          - name: POSTGRES_USER
+            value: <YOUR_DB_USER>
+          - name: POSTGRES_PASSWORD
+            value: <YOUR_DB_PASSWORD>
+          - name: POSTGRES_DB
+            value: keycloak
+          volumeMounts:
+          - mountPath: /var/lib/postgresql/data
+            name: postgres-data
+        volumes:
+        - name: postgres-data
+          persistentVolumeClaim:
+            claimName: postgres-pvc
+
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: postgres
+  spec:
+    ports:
+    - port: 5432
+    selector:
+      app: postgres
+
+NOTE: In production, replace the plaintext env values with references to a
+Kubernetes Secret:
+  env:
+  - name: POSTGRES_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: postgres-secret
+        key: password
+
+================================================================================
+12. PHASE 9 - KEYCLOAK 26 DEPLOYMENT AND CONFIGURATION
+================================================================================
+
+SECTION A: DEPLOYMENT
+
+Keycloak 26.0.8 is deployed as a Kubernetes Deployment and exposed via an
+Nginx Ingress at the configured hostname.
+
+CRITICAL STARTUP FLAGS:
+Keycloak is built on Quarkus and uses an optimized build system. Before the
+server starts, it must run a "build" step that compiles configuration options
+and extension features into an optimized binary. I enable the 'organization'
+feature (note: singular, not plural - a bug I discovered during deployment)
+during the build step:
+
+  command: ["/bin/sh", "-c"]
+  args: ["/opt/keycloak/bin/kc.sh build --features=organization && /opt/keycloak/bin/kc.sh start"]
+
+KEY ENVIRONMENT VARIABLES:
+  - KC_DB: postgres
+    Tells Keycloak to use the PostgreSQL driver.
+
+  - KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+    The JDBC connection string. "postgres" resolves to the PostgreSQL Service's
+    ClusterIP via CoreDNS (Kubernetes internal DNS).
+
+  - KC_HOSTNAME: keycloak-k8s.openstacklab.me
+    The public-facing hostname. Keycloak uses this to construct redirect URIs
+    and validate that the Host header matches expectations.
+
+  - KC_PROXY_HEADERS: xforwarded
+    This is essential when Keycloak sits behind a reverse proxy (Nginx Ingress).
+    It tells Keycloak to trust the X-Forwarded-For, X-Forwarded-Host, and
+    X-Forwarded-Proto headers injected by Nginx. Without this, Keycloak
+    generates redirect URIs using its internal HTTP address instead of the
+    public HTTPS URL, causing "Something Went Wrong" errors on login.
+
+  - KC_HTTP_ENABLED: "true"
+    Keycloak listens on HTTP internally. SSL is terminated at Cloudflare.
+
+  - KC_BOOTSTRAP_ADMIN_USERNAME / KC_BOOTSTRAP_ADMIN_PASSWORD:
+    The initial admin credentials. Note: In Keycloak 26, the old
+    KEYCLOAK_ADMIN / KEYCLOAK_ADMIN_PASSWORD variables are deprecated.
+    Use the KC_BOOTSTRAP_ prefixed variables instead.
+
+STARTUP TIME: Keycloak typically takes 40-50 seconds to complete its first-boot
+database schema initialization. During this time, the pod reports "1/1 Running"
+to Kubernetes (the container has started), but the HTTP endpoint is not yet
+accepting connections. This causes a brief 502 Bad Gateway when accessed
+immediately. This is expected and resolves on its own.
+
+SECTION B: REALM AND CLIENT CONFIGURATION
+
+After Keycloak starts, log into the Admin Console and configure:
+
+1. CREATE A REALM named 'kubernetes'. Never use the built-in 'master' realm
+   for application authentication - it is the administrative realm and should
+   only contain the bootstrap admin account.
+
+2. CREATE AN OIDC CLIENT named 'k8s-cluster':
+   - Access Type: Confidential (generates a client secret)
+   - Standard Flow Enabled: Yes
+   - Valid Redirect URIs: Add all application callback URLs that need to
+     authenticate via this client (e.g., Headlamp, kubelogin).
+   - Web Origins: +  (allows all valid redirect URI origins)
+
+3. CREATE USER GROUPS to represent your tenants. Example:
+   - A top-level group 'Acme' with sub-groups 'Acme/Developers', 'Acme/Viewers'
+
+4. CREATE A GROUP MAPPER in the 'k8s-cluster' client's dedicated client scope:
+   - Go to: kubernetes Realm -> Clients -> k8s-cluster -> Client Scopes
+   - Click "k8s-cluster-dedicated" -> Add Mapper -> "By configuration"
+   - Choose "Group Membership"
+   - Token Claim Name: groups
+   - Full group path: OFF (this is critical - produces flat group names like
+     "Acme/Developers" instead of a nested JSON object that is harder to parse)
+   - Add to ID token: ON
+   - Add to access token: ON
+
+   WHY FLAT NAMES: The Kubernetes API server's --oidc-groups-claim flag expects
+   a flat string array in the JWT token. A nested JSON structure will not be
+   parsed correctly. With "full path" OFF, the claim looks like:
+     "groups": ["Acme", "Acme/Developers"]
+   With it ON, it produces an incompatible nested object.
+
+5. CREATE USERS and assign them to groups via the Groups tab.
+
+SECTION C: ORGANIZATIONS FEATURE
+
+Keycloak 26 introduced the Organizations feature (formally known as B2B multi-
+tenancy). This allows you to model each tenant company as a distinct
+"organization" within the realm, with:
+  - Separate identity provider configurations per organization
+  - Organization-specific admin roles
+  - Member management delegated to organization admins
+
+To enable it, the 'build' step must include '--features=organization' and the
+Fine-Grained Admin Permissions (FGAP) must be enabled in the realm settings.
+
+IMPORTANT: Organization Admins have the following verified capabilities:
+  SUPPORTED:              View members of their own organization
+  SUPPORTED:              Manage members of their own organization (add/remove)
+  SUPPORTED WITH FGAP:    Manage organization groups (requires custom role config)
+  REQUIRES CUSTOM DESIGN: Organization admins managing other admins
+  NOT SUPPORTED:          Creating new organizations (only realm admins can do this)
+  NOT SUPPORTED:          Cross-organization visibility (tenant A cannot see tenant B)
+
+================================================================================
+13. PHASE 10 - KUBE-API OIDC INTEGRATION
+================================================================================
+
+This phase integrates the Kubernetes API server directly with Keycloak. Once
+configured, the API server will accept JWT tokens issued by Keycloak in place
+of traditional client certificates. This is the foundation of the SSO model.
+
+Step 1: Edit the API server static pod manifest:
+
+  user@k8s-node:~$ sudo nano /etc/kubernetes/manifests/kube-apiserver.yaml
+
+Step 2: Add the following flags to the 'command:' array in the spec:
+
+    - --oidc-issuer-url=https://keycloak-k8s.openstacklab.me/realms/kubernetes
+    - --oidc-client-id=k8s-cluster
+    - --oidc-username-claim=preferred_username
+    - --oidc-groups-claim=groups
+
+EXPLANATION OF FLAGS:
+  - --oidc-issuer-url: The base URL of the Keycloak realm. The API server
+    downloads the OIDC Discovery document from this URL + /.well-known/openid-configuration
+    to learn the JWKS endpoint and verify token signatures.
+
+  - --oidc-client-id: Tells the API server to only accept tokens that were
+    issued for this specific client ID. Tokens issued for other clients (like
+    Headlamp's own client) will be rejected with an "audience" error unless
+    they also include 'k8s-cluster' in their 'aud' claim.
+
+  - --oidc-username-claim: Which JWT claim to use as the Kubernetes username.
+    'preferred_username' maps to the Keycloak username. The full username in
+    Kubernetes will appear as:
+    "https://keycloak-k8s.openstacklab.me/realms/kubernetes#alice"
+
+  - --oidc-groups-claim: Which JWT claim contains the user's groups. This must
+    match the "Token Claim Name" configured in the Keycloak Group Mapper.
+
+Step 3: SAVE AND EXIT. kubelet monitors the /etc/kubernetes/manifests/ directory.
+Within seconds of saving the file, it will detect the change and automatically
+terminate and restart the kube-apiserver static pod with the new flags.
+
+Monitor the restart:
+  user@k8s-node:~$ kubectl get pods -n kube-system -w
+
+If the API server fails to restart, check /var/log/syslog for parsing errors.
+A typo in the YAML can prevent the pod from starting, in which case 'kubectl'
+will temporarily stop working (the API server is down). In that case, revert
+the change immediately.
+
+IMPORTANT - THE AUDIENCE TRAP:
+When an application (like Headlamp) has its own dedicated OIDC client in
+Keycloak (e.g., a 'headlamp' client), the JWT token it receives will have:
+  "aud": ["headlamp"]
+
+The Kubernetes API server is configured to only accept tokens with:
+  "aud": ["k8s-cluster"]
+
+This mismatch causes an authentication failure with the message:
+  "Its API server may not trust this OIDC provider (issuer, client ID, or audience)"
+
+SOLUTION: Add an Audience Mapper to the Headlamp client in Keycloak that
+stamps 'k8s-cluster' onto Headlamp's tokens. Use kcadm.sh:
+
+  kubectl exec -i deployment/keycloak -- /opt/keycloak/bin/kcadm.sh \
+    config credentials --server http://localhost:8080 --realm master \
+    --user admin --password <ADMIN_PASSWORD>
+
+  CID=$(kubectl exec -i deployment/keycloak -- /opt/keycloak/bin/kcadm.sh \
+    get clients -r kubernetes -q clientId=headlamp | \
+    grep -o '"id" : "[^"]*' | head -1 | cut -d'"' -f4)
+
+  kubectl exec -i deployment/keycloak -- /opt/keycloak/bin/kcadm.sh \
+    create clients/$CID/protocol-mappers/models -r kubernetes -f - <<JSON
+  {
+    "protocol": "openid-connect",
+    "protocolMapper": "oidc-audience-mapper",
+    "name": "k8s-cluster-audience",
+    "config": {
+      "included.client.audience": "k8s-cluster",
+      "id.token.claim": "true",
+      "access.token.claim": "true"
+    }
+  }
+  JSON
+
+================================================================================
+14. PHASE 11 - MULTI-TENANT RBAC MODEL
+================================================================================
+
+With OIDC configured, the Kubernetes API can now authenticate users via their
+Keycloak identity. The next step is authorization - controlling what each
+authenticated user is allowed to do.
+
+TENANT MODEL:
+  - Each organization gets one or more dedicated namespaces.
+    Example: Acme Corp gets 'acme' (or 'acme-dev', 'acme-prod').
+  - Users are members of Keycloak groups that map directly to Kubernetes Groups
+    in the RBAC system.
+  - A Kubernetes RoleBinding restricts the Group's access to ONLY their namespace.
+
+Step 1: Create the tenant namespace:
+  user@k8s-node:~$ kubectl create namespace acme
+
+Step 2: Create the RoleBinding. I bind the Kubernetes built-in 'admin'
+ClusterRole (which grants full CRUD access to all namespaced resources but NOT
+cluster-level resources like Nodes or ClusterRoles) to the Keycloak group.
+
+  cat <<EOF | kubectl apply -f -
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: acme-developers-admin
+    namespace: acme
+  subjects:
+  - kind: Group
+    name: "Acme/Developers"   # Must EXACTLY match the group claim in Keycloak JWT
+    apiGroup: rbac.authorization.k8s.io
+  roleRef:
+    kind: ClusterRole
+    name: admin
+    apiGroup: rbac.authorization.k8s.io
+  EOF
+
+HOW THE SECURITY BOUNDARY WORKS:
+A user in the 'Acme/Developers' Keycloak group authenticates to Kubernetes.
+Their JWT token contains:
+  "groups": ["Acme", "Acme/Developers"]
+
+The API server verifies the token signature against Keycloak's JWKS endpoint,
+extracts the username and groups, and then evaluates RBAC rules:
+
+  Can Acme/Developers create pods in namespace "acme"?     -> YES (RoleBinding exists)
+  Can Acme/Developers create pods in namespace "kube-system"? -> NO (no binding)
+  Can Acme/Developers list Nodes (cluster-scoped)?         -> NO (RoleBinding is namespace-scoped)
+  Can Acme/Developers create ClusterRoles?                 -> NO (admin ClusterRole excludes this)
+
+VERIFIED TEST RESULT (from my deployment):
+  When a user authenticated as Alice (Acme/Developers group) attempted:
+    kubectl run test-pod --image=nginx -n kube-system
+
+  Result:
+    Error from server (Forbidden): pods is forbidden: User
+    "https://keycloak-k8s.../realms/kubernetes#alice" cannot create
+    resource "pods" in API group "" in the namespace "kube-system"
+
+  When the same user attempted:
+    kubectl run test-pod --image=nginx -n acme
+
+  Result:
+    pod/test-pod created
+
+This proves namespace isolation via OIDC + RBAC is working correctly.
+
+================================================================================
+15. PHASE 12 - HEADLAMP DASHBOARD (SSO-ENABLED)
+================================================================================
+
+Headlamp is a Kubernetes web dashboard designed for multi-user environments.
+Unlike the legacy Kubernetes Dashboard (which uses service account tokens),
+Headlamp supports OIDC authentication, meaning it delegates all login to
+Keycloak and uses the user's OIDC token to talk to the Kubernetes API.
+
+This means:
+  - Users log into Headlamp using their Keycloak credentials.
+  - Headlamp's API calls to Kubernetes are made using the user's own JWT token.
+  - Kubernetes evaluates RBAC based on that token, so Headlamp automatically
+    shows only the namespaces and resources the user is allowed to access.
+  - There is no separate "Headlamp account" to manage.
+
+Deploy Headlamp via Helm:
+  user@k8s-node:~$ helm repo add headlamp https://headlamp-k8s.github.io/headlamp
+  user@k8s-node:~$ helm repo update
+
+  user@k8s-node:~$ cat <<EOF > headlamp-values.yaml
+  config:
+    oidc:
+      clientID: headlamp
+      clientSecret: <HEADLAMP_CLIENT_SECRET>
+      issuerURL: https://keycloak-k8s.openstacklab.me/realms/kubernetes
+      scopes: "openid,profile,email,groups"
+  ingress:
+    enabled: true
+    ingressClassName: nginx
+    hosts:
+    - host: dashboard.openstacklab.me
+      paths:
+      - path: /
+        type: ImplementationSpecific
+  EOF
+
+  user@k8s-node:~$ kubectl create namespace headlamp
+  user@k8s-node:~$ helm upgrade --install headlamp headlamp/headlamp \
+    --namespace headlamp --values headlamp-values.yaml
+
+REQUIRED KEYCLOAK CONFIGURATION FOR HEADLAMP:
+1. Create a new client in the 'kubernetes' realm named 'headlamp'.
+2. Set Access Type to Confidential (to get a client secret).
+3. Add a Valid Redirect URI: https://dashboard.openstacklab.me/oidc-callback
+4. Add the Audience Mapper as described in Phase 10 to include 'k8s-cluster'
+   in Headlamp tokens (required for Kubernetes API access).
+
+WHAT EMPLOYEES SEE IN HEADLAMP:
+When Alice (from Acme/Developers) logs in:
+  - She sees only the 'acme' namespace in her namespace filter.
+  - She can view Pods, Deployments, Services, ConfigMaps, and logs for her apps.
+  - She cannot see kube-system, headlamp, default, or any other namespace.
+  - She cannot create ClusterRoles, modify RBAC, or access Node-level metrics.
+
+The Headlamp overview page will show errors like "Forbidden" for cluster-level
+resources. This is EXPECTED and correct behavior. Navigate to
+Namespaces -> acme -> Workloads to see her permitted resources.
+
+================================================================================
+16. PHASE 13 - DEVELOPER CLI WORKFLOW (KUBELOGIN)
+================================================================================
+
+For developers who prefer the command line, I provide a kubeconfig file that
+uses the 'kubelogin' exec plugin. This enables browser-based OIDC authentication
+from the developer's local Windows or Mac machine.
+
+PREREQUISITES FOR THE DEVELOPER'S LAPTOP:
+  1. kubectl (Download from kubernetes.io/docs/tasks/tools)
+  2. Helm (helm.sh/docs/intro/install)
+  3. kubelogin plugin (github.com/int128/kubelogin):
+     Windows (PowerShell):
+       winget install int128.kubelogin
+     Mac:
+       brew install int128/kubelogin/kubelogin
+
+THE KUBECONFIG FILE TO DISTRIBUTE TO EMPLOYEES:
+(Customize with your actual cluster CA certificate)
+
+  apiVersion: v1
+  kind: Config
+  clusters:
+  - name: k8s-platform
+    cluster:
+      server: https://kubernetes.openstacklab.me
+      certificate-authority-data: <BASE64_ENCODED_CA_CERT>
+  contexts:
+  - name: acme-context
+    context:
+      cluster: k8s-platform
+      user: oidc-user
+      namespace: acme
+  current-context: acme-context
+  users:
+  - name: oidc-user
+    user:
+      exec:
+        apiVersion: client.authentication.k8s.io/v1beta1
+        command: kubectl
+        args:
+        - oidc-login
+        - get-token
+        - --oidc-issuer-url=https://keycloak-k8s.openstacklab.me/realms/kubernetes
+        - --oidc-client-id=k8s-cluster
+        - --grant-type=auto
+
+GETTING THE CA CERTIFICATE:
+  user@k8s-node:~$ kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}'
+
+WHAT HAPPENS WHEN THE DEVELOPER RUNS kubectl:
+  1. Developer runs: kubectl get pods -n acme
+  2. kubectl detects the 'exec' credential plugin and calls 'kubelogin'.
+  3. kubelogin opens the developer's default web browser automatically.
+  4. The browser navigates to the Keycloak login page.
+  5. The developer logs in with their Keycloak username and password.
+  6. Keycloak redirects back to a local kubelogin listener with the auth code.
+  7. kubelogin exchanges the code for a JWT token (short-lived, typically 5 min).
+  8. kubelogin returns the token to kubectl.
+  9. kubectl sends the request to the Kubernetes API with the token.
+  10. The API server validates the token with Keycloak's JWKS keys.
+  11. Kubernetes evaluates RBAC and returns only permitted resources.
+
+The developer never sees a password prompt in their terminal. The token is
+cached locally and refreshed automatically. If the token expires or the session
+is revoked in Keycloak, the next kubectl command triggers a new browser login.
+
+SECURITY PROPERTIES OF THIS WORKFLOW:
+  - Zero passwords stored in the kubeconfig file.
+  - Short token lifetime (5 minutes by default in Keycloak).
+  - Full audit trail in Keycloak (every login is logged with timestamp and IP).
+  - Revoke access instantly by disabling the user in Keycloak, with no need
+    to rotate or redistribute kubeconfig files.
+  - The kubeconfig is safe to distribute via email or Slack because it contains
+    no credentials, only the address of your cluster and Keycloak.
+
+================================================================================
+17. ARCHITECTURE DECISION LOG
+================================================================================
+
+DECISION: Use QEMU SLIRP networking instead of TAP/Bridge
+  REASON: The physical host runs OpenStack/Kolla with active OVS bridges
+  (qbr*, qvo* interfaces). Bridging a new TAP interface into the host's
+  network risked corrupting MAC tables and causing packet loss on existing
+  OpenStack VMs. SLIRP creates a completely isolated private NAT network
+  inside the QEMU process, with no interaction with the host's network stack.
+  TRADE-OFF: The Kubernetes VM cannot be directly addressed from other hosts
+  on the internal network. Traffic must pass through the QEMU port-forward.
+
+DECISION: Use Cloudflare Tunnel for edge routing instead of opening firewall ports
+  REASON: The physical datacenter firewall does not allow inbound connections
+  to arbitrary server IPs. Cloudflare Tunnel works via an outbound connection
+  from the server to Cloudflare's edge, requiring no inbound rules. It also
+  provides DDoS protection and SSL termination at zero additional cost.
+
+DECISION: Single-node Kubernetes cluster instead of multi-node
+  REASON: The prototype phase prioritizes getting the tenant access model and
+  OIDC integration correct before scaling out. Adding worker nodes is a
+  straightforward procedure once the control plane is correct. Calling a
+  single-node cluster "highly available" would be incorrect; this is explicitly
+  a lab/MVP architecture.
+
+DECISION: local-path-provisioner instead of distributed storage
+  REASON: Rook/Ceph and similar solutions require dedicated disks and multiple
+  nodes. local-path-provisioner is the simplest provisioner for the single-node
+  case. The known limitation (data loss if the disk fails) is acceptable for
+  this phase. The architecture explicitly notes that production evolution
+  requires a distributed storage solution.
+
+DECISION: Calico as the CNI over Flannel or Cilium
+  REASON: Calico provides both the overlay network (pod-to-pod communication)
+  AND NetworkPolicy enforcement (tenant traffic isolation). Flannel does not
+  support NetworkPolicy. Cilium would be an excellent choice but has a higher
+  operational complexity. For this scale, Calico provides the right balance of
+  features and simplicity.
+
+================================================================================
+END
+================================================================================
